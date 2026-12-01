@@ -215,7 +215,7 @@ jobs:
         run: bash scripts/clean_checkout_test.sh
 
       - name: Download release artifacts from build-and-verify
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           name: stellar-release-${{ github.ref_name }}
           path: stellar-contracts/release-artifacts
