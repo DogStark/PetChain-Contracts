@@ -1,7 +1,7 @@
 #![no_std]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, Symbol,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env, String, Symbol,
 };
 
 /// Storage keys for the foster placement module.
@@ -139,7 +139,7 @@ impl FosterContract {
     }
 
     /// Opens a new foster placement for `foster_owner` starting now and lasting
-    /// `duration` seconds. Only the contract owner may open placements.
+    /// `duration` seconds. Both the contract owner and foster owner must authorize.
     pub fn open_placement(
         env: Env,
         pet_id: u64,
@@ -152,6 +152,7 @@ impl FosterContract {
             .get(&DataKey::Owner)
             .ok_or(FosterError::NotInitialized)?;
         owner.require_auth();
+        foster_owner.require_auth();
 
         if duration == 0 || duration > MAX_TOTAL_DURATION {
             return Err(FosterError::InvalidDuration);
@@ -218,7 +219,7 @@ impl FosterContract {
         env: Env,
         placement_id: u64,
         extra_duration: u64,
-        reason: Symbol,
+        reason: String,
     ) -> Result<u64, FosterError> {
         migrate_placements(&env);
 
@@ -364,7 +365,10 @@ impl FosterContract {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, testutils::Ledger, Env};
+    use soroban_sdk::{
+        testutils::{Address as _, MockAuth, MockAuthInvoke},
+        Env, IntoVal,
+    };
 
     fn setup(env: &Env) -> (FosterContractClient<'_>, Address, Address) {
         env.mock_all_auths();
@@ -382,7 +386,7 @@ mod test {
         let (client, _owner, _shelter) = setup(&env);
         let foster = Address::generate(&env);
         let id = client.open_placement(&1, &foster, &1_000);
-        let new_end = client.renew_placement(&id, &500, &symbol_short!("ok"));
+        let new_end = client.renew_placement(&id, &500, &String::from_str(&env, "ok"));
         assert_eq!(new_end, 1_500);
         let p = client.get_placement(&id);
         assert_eq!(p.renewals, 1);
@@ -397,7 +401,7 @@ mod test {
         let id = client.open_placement(&2, &foster, &1_000);
         // Drop all auth mocks: the foster owner / shelter auth will fail.
         env.set_auths(&[]);
-        let res = client.try_renew_placement(&id, &500, &symbol_short!("no"));
+        let res = client.try_renew_placement(&id, &500, &String::from_str(&env, "no"));
         assert!(res.is_err());
         // State unchanged.
         let p = client.get_placement(&id);
@@ -412,9 +416,9 @@ mod test {
         let foster = Address::generate(&env);
         let id = client.open_placement(&3, &foster, &1_000);
         for _ in 0..MAX_RENEWALS {
-            client.renew_placement(&id, &100, &symbol_short!("ok"));
+            client.renew_placement(&id, &100, &String::from_str(&env, "ok"));
         }
-        let res = client.try_renew_placement(&id, &100, &symbol_short!("ok"));
+        let res = client.try_renew_placement(&id, &100, &String::from_str(&env, "ok"));
         assert_eq!(res, Err(Ok(FosterError::MaxRenewalsExceeded)));
         let p = client.get_placement(&id);
         assert_eq!(p.renewals, MAX_RENEWALS);
@@ -425,8 +429,8 @@ mod test {
         let env = Env::default();
         let (client, _owner, _shelter) = setup(&env);
         let foster = Address::generate(&env);
-        let id = client.open_placement(&4, &foster, &MAX_TOTAL_DURATION);
-        let res = client.try_renew_placement(&id, &1, &symbol_short!("ok"));
+        let id = client.open_placement(&foster, &MAX_TOTAL_DURATION);
+        let res = client.try_renew_placement(&id, &1, &String::from_str(&env, "ok"));
         assert_eq!(res, Err(Ok(FosterError::MaxTotalDurationExceeded)));
         let p = client.get_placement(&id);
         assert_eq!(p.renewals, 0);
@@ -437,8 +441,8 @@ mod test {
         let env = Env::default();
         let (client, _owner, _shelter) = setup(&env);
         let foster = Address::generate(&env);
-        let id = client.open_placement(&5, &foster, &1_000);
-        let res = client.try_renew_placement(&id, &0, &symbol_short!("ok"));
+        let id = client.open_placement(&6, &foster, &1_000);
+        let res = client.try_renew_placement(&id, &0, &String::from_str(&env, "ok"));
         assert_eq!(res, Err(Ok(FosterError::InvalidDuration)));
     }
 
@@ -449,7 +453,7 @@ mod test {
         let foster = Address::generate(&env);
         let id = client.open_placement(&6, &foster, &1_000);
         client.end_placement(&id);
-        let res = client.try_renew_placement(&id, &100, &symbol_short!("ok"));
+        let res = client.try_renew_placement(&id, &100, &String::from_str(&env, "ok"));
         assert_eq!(res, Err(Ok(FosterError::PlacementNotActive)));
     }
 
@@ -457,7 +461,7 @@ mod test {
     fn renew_missing_placement_rejected() {
         let env = Env::default();
         let (client, _owner, _shelter) = setup(&env);
-        let res = client.try_renew_placement(&999, &100, &symbol_short!("ok"));
+        let res = client.try_renew_placement(&999, &100, &String::from_str(&env, "ok"));
         assert_eq!(res, Err(Ok(FosterError::PlacementNotFound)));
     }
 
@@ -496,8 +500,22 @@ mod test {
     }
 
     #[test]
-    fn legacy_placements_migrate_with_unknown_pet_id() {
+    fn open_placement_requires_foster_owner_authorization() {
         let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register_contract(None, FosterContract);
+        let client = FosterContractClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let shelter = Address::generate(&env);
+        let foster = Address::generate(&env);
+        let legacy = LegacyPlacement {
+            id: 1,
+            foster_owner: foster,
+            start_time: 0,
+            end_time: 1_000,
+            renewals: 0,
+            status: PlacementStatus:
         let contract_id = env.register_contract(None, FosterContract);
         let client = FosterContractClient::new(&env, &contract_id);
         let owner = Address::generate(&env);
@@ -529,5 +547,54 @@ mod test {
         assert_eq!(migrated.pet_id, LEGACY_PET_ID);
         assert_eq!(migrated.end_time, 1_000);
         assert_eq!(client.get_active_placement_for_pet(&LEGACY_PET_ID), None);
+    }
+
+    #[test]
+    fn open_placement_requires_foster_owner_authorization() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract_id = env.register_contract(None, FosterContract);
+        let client = FosterContractClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let shelter = Address::generate(&env);
+        let foster_owner = Address::generate(&env);
+        client.initialize(&owner, &shelter);
+
+        let invoke = MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "open_placement",
+            args: (foster_owner.clone(), 1_000u64).into_val(&env),
+            sub_invokes: &[],
+        };
+        let owner_auth = MockAuth {
+            address: &owner,
+            invoke: &invoke,
+        };
+        env.mock_auths(&[owner_auth]);
+
+        assert!(client
+            .try_open_placement(&foster_owner, &1_000)
+            .is_err());
+    }
+
+    #[test]
+    fn renewal_reason_string_enforces_the_documented_byte_limit() {
+        let env = Env::default();
+        let (client, _owner, _shelter) = setup(&env);
+        let foster_owner = Address::generate(&env);
+        let id = client.open_placement(&foster_owner, &1_000);
+        let max_length_reason =
+            String::from_str(&env, &"x".repeat(MAX_REASON_LEN as usize));
+        client.renew_placement(&id, &100, &max_length_reason);
+
+        let over_limit_reason =
+            String::from_str(&env, &"x".repeat((MAX_REASON_LEN + 1) as usize));
+        let before = client.get_placement(&id);
+        assert_eq!(
+            client.try_renew_placement(&id, &100, &over_limit_reason),
+            Err(Ok(FosterError::ReasonTooLong))
+        );
+        assert_eq!(client.get_placement(&id).end_time, before.end_time);
+        assert_eq!(client.get_placement(&id).renewals, before.renewals);
     }
 }

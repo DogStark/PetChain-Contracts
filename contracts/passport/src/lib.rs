@@ -10,6 +10,7 @@ pub enum DataKey {
     Version,
     Passport(Address),
     FieldSettings(Address),
+    ContentVersion(Address),
     Snapshot(Address, u32),
     SnapshotCount(Address),
     SnapshotRevoked(Address, u32),
@@ -146,7 +147,17 @@ impl PassportContract {
         owner.require_auth();
         let mut stored = passport;
         stored.owner = owner.clone();
-        env.storage().persistent().set(&DataKey::Passport(owner), &stored);
+        env.storage().persistent().set(&DataKey::Passport(owner.clone()), &stored);
+        // Bump content version so receipts for the same field-selection version
+        // but different passport content produce different digests.
+        let cv: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContentVersion(owner.clone()))
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&DataKey::ContentVersion(owner), &(cv + 1));
         Ok(())
     }
 
@@ -291,7 +302,12 @@ impl PassportContract {
             return Err(Error::ReceiptExpired);
         }
         let view = Self::get_passport_view(env.clone(), owner.clone())?;
-        let digest = Self::digest_view(&env, &view);
+        let content_version: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContentVersion(owner.clone()))
+            .unwrap_or(0);
+        let digest = Self::digest_view(&env, &view, content_version);
         let receipt = VerificationReceipt {
             pet_id: owner.clone(),
             passport_version: settings.version,
@@ -436,6 +452,15 @@ impl PassportContract {
             .ok_or(Error::SnapshotNotFound)
     }
 
+    /// Compute the next monotonic content version for an owner's passport data.
+    fn next_content_version(env: &Env, owner: &Address) -> u32 {
+        let current: Option<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContentVersion(owner.clone()));
+        current.unwrap_or(0) + 1
+    }
+
     /// Compute the next monotonic version for an owner's field settings.
     fn next_version(env: &Env, owner: &Address) -> u32 {
         let current: Option<FieldSettings> = env
@@ -449,12 +474,20 @@ impl PassportContract {
     }
 
     /// Deterministic digest over the selected view fields.
-    fn digest_view(env: &Env, view: &PassportView) -> BytesN<32> {
+    ///
+    /// `content_version` is included so that two calls with the same
+    /// field-selection version but different passport content (written via
+    /// `set_passport` between the two calls) produce different digests.
+    fn digest_view(env: &Env, view: &PassportView, content_version: u32) -> BytesN<32> {
         let mut bytes: Vec<u8> = Vec::new(env);
         bytes.push_back((view.version & 0xff) as u8);
         bytes.push_back(((view.version >> 8) & 0xff) as u8);
         bytes.push_back(((view.version >> 16) & 0xff) as u8);
         bytes.push_back(((view.version >> 24) & 0xff) as u8);
+        bytes.push_back((content_version & 0xff) as u8);
+        bytes.push_back(((content_version >> 8) & 0xff) as u8);
+        bytes.push_back(((content_version >> 16) & 0xff) as u8);
+        bytes.push_back(((content_version >> 24) & 0xff) as u8);
         if let Some(name) = view.name.clone() {
             for b in name.to_bytes().iter() {
                 bytes.push_back(b);
@@ -470,11 +503,103 @@ impl PassportContract {
                 bytes.push_back(b);
             }
         }
+        if let Some(birth_date) = view.birth_date {
+            for byte in birth_date.to_le_bytes().iter() {
+                bytes.push_back(*byte);
+            }
+        }
         if let Some(microchip_id) = view.microchip_id.clone() {
             for b in microchip_id.to_bytes().iter() {
                 bytes.push_back(b);
             }
         }
+        if let Some(ref vaccinations) = view.vaccinations {
+            for vax in vaccinations.iter() {
+                for b in vax.to_bytes().iter() {
+                    bytes.push_back(b);
+                }
+            }
+        }
         env.crypto().sha256(&bytes).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::Address as _, vec, Env};
+
+    /// Two views differing only in birth_date must produce different digests (#1572).
+    #[test]
+    fn digest_differs_when_birth_date_changes() {
+        let env = Env::default();
+
+        let owner = Address::generate(&env);
+        let view1 = PassportView {
+            version: 1,
+            owner: owner.clone(),
+            name: Some(soroban_sdk::String::from_str(&env, "Rex")),
+            species: None,
+            breed: None,
+            birth_date: Some(1_000_000),
+            microchip_id: None,
+            vaccinations: None,
+        };
+        let mut view2 = view1.clone();
+        view2.birth_date = Some(2_000_000);
+
+        let d1 = PassportContract::digest_view(&env, &view1, 1);
+        let d2 = PassportContract::digest_view(&env, &view2, 1);
+        assert_ne!(d1, d2, "birth_date change must alter the digest");
+    }
+
+    /// Two views differing only in vaccinations must produce different digests (#1572).
+    #[test]
+    fn digest_differs_when_vaccinations_change() {
+        let env = Env::default();
+
+        let owner = Address::generate(&env);
+        let view1 = PassportView {
+            version: 1,
+            owner: owner.clone(),
+            name: None,
+            species: None,
+            breed: None,
+            birth_date: None,
+            microchip_id: None,
+            vaccinations: Some(vec![&env, soroban_sdk::String::from_str(&env, "Rabies")]),
+        };
+        let mut view2 = view1.clone();
+        view2.vaccinations = Some(vec![&env, soroban_sdk::String::from_str(&env, "Distemper")]);
+
+        let d1 = PassportContract::digest_view(&env, &view1, 1);
+        let d2 = PassportContract::digest_view(&env, &view2, 1);
+        assert_ne!(d1, d2, "vaccinations change must alter the digest");
+    }
+
+    /// digest_view with different content_version produces different digests even with
+    /// identical selected fields — verifies that set_passport bumps content (#1573).
+    #[test]
+    fn digest_differs_when_content_version_changes() {
+        let env = Env::default();
+
+        let owner = Address::generate(&env);
+        let view = PassportView {
+            version: 1,
+            owner: owner.clone(),
+            name: Some(soroban_sdk::String::from_str(&env, "Rex")),
+            species: None,
+            breed: None,
+            birth_date: Some(1_000_000),
+            microchip_id: None,
+            vaccinations: None,
+        };
+
+        let d1 = PassportContract::digest_view(&env, &view, 1);
+        let d2 = PassportContract::digest_view(&env, &view, 2);
+        assert_ne!(
+            d1, d2,
+            "different content_version must produce different digests"
+        );
     }
 }
