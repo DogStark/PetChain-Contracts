@@ -29,12 +29,20 @@ fn bench_concurrent_load(c: &mut Criterion) {
     let mut group = c.benchmark_group("concurrent_record_failure");
 
     for threads in [2usize, 4, 8] {
+        // Construction and pre-population are excluded from the timed region: we
+        // want to measure steady-state concurrent contention on a populated limiter,
+        // not allocation or map-resize behavior on an empty one.
+        let limiter = Arc::new(InMemoryRateLimiter::new(1000, 60, 300));
+        // Pre-populate with 500 keys so the internal map is already sized.
+        for i in 0..500u32 {
+            limiter.record_failure(&format!("seed:{}", i));
+        }
+
         group.bench_with_input(
             BenchmarkId::from_parameter(threads),
             &threads,
             |b, &n_threads| {
                 b.iter(|| {
-                    let limiter = Arc::new(InMemoryRateLimiter::new(1000, 60, 300));
                     let handles: Vec<_> = (0..n_threads)
                         .map(|t| {
                             let lim = Arc::clone(&limiter);
