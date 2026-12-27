@@ -27,7 +27,17 @@ pub enum BreedingError {
     InvalidDepth = 13,
     ConsentRequired = 14,
     SelfPairReservation = 15,
+    AdminAlreadyInitialized = 16,
+    NotAdmin = 17,
+    NotEligibleReviewer = 18,
+    ProposerCannotApprove = 19,
+    UnverifiedVet = 20,
 }
+
+/// A policy exception always needs at least two independent, allowlisted
+/// reviewer approvals -- the proposer cannot pick a weaker threshold
+/// themselves (issue #1579).
+pub const MIN_POLICY_EXCEPTION_APPROVALS: u32 = 2;
 
 #[contracttype]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -143,6 +153,52 @@ fn save_breeding_storage(env: &Env, storage: &BreedingStorage) {
     env.storage().persistent().set(&"breeding_store", storage);
 }
 
+fn load_admin(env: &Env) -> Option<Address> {
+    env.storage().persistent().get(&"breed_admin")
+}
+
+fn require_admin(env: &Env, caller: &Address) -> Result<(), BreedingError> {
+    caller.require_auth();
+    match load_admin(env) {
+        Some(admin) if admin == *caller => Ok(()),
+        _ => Err(BreedingError::NotAdmin),
+    }
+}
+
+fn load_policy_reviewers(env: &Env) -> Vec<Address> {
+    env.storage()
+        .persistent()
+        .get(&"policy_reviewers")
+        .unwrap_or(Vec::new(env))
+}
+
+fn load_verified_vets(env: &Env) -> Vec<Address> {
+    env.storage()
+        .persistent()
+        .get(&"verified_vets")
+        .unwrap_or(Vec::new(env))
+}
+
+fn vec_contains(items: &Vec<Address>, target: &Address) -> bool {
+    for i in 0..items.len() {
+        if items.get(i).unwrap() == *target {
+            return true;
+        }
+    }
+    false
+}
+
+fn vec_without(env: &Env, items: &Vec<Address>, target: &Address) -> Vec<Address> {
+    let mut out = Vec::new(env);
+    for i in 0..items.len() {
+        let item = items.get(i).unwrap();
+        if item != *target {
+            out.push_back(item);
+        }
+    }
+    out
+}
+
 #[contract]
 pub struct PetChainBreedingContract;
 
@@ -191,6 +247,77 @@ impl PetChainBreedingContract {
         Ok(id)
     }
 
+    /// One-time admin bootstrap. There is no deploy-time constructor for
+    /// this contract, so the first caller to successfully invoke this
+    /// becomes the admin who manages the verified-vet and policy-reviewer
+    /// allowlists below; it cannot be called again once set.
+    pub fn initialize(env: Env, admin: Address) -> Result<(), BreedingError> {
+        admin.require_auth();
+        if load_admin(&env).is_some() {
+            return Err(BreedingError::AdminAlreadyInitialized);
+        }
+        env.storage().persistent().set(&"breed_admin", &admin);
+        Ok(())
+    }
+
+    /// Add `vet` to the verified-vet allowlist (issue #1578). Admin-only.
+    pub fn add_verified_vet(env: Env, admin: Address, vet: Address) -> Result<(), BreedingError> {
+        require_admin(&env, &admin)?;
+        let mut vets = load_verified_vets(&env);
+        if !vec_contains(&vets, &vet) {
+            vets.push_back(vet);
+        }
+        env.storage().persistent().set(&"verified_vets", &vets);
+        Ok(())
+    }
+
+    /// Remove `vet` from the verified-vet allowlist. Admin-only.
+    pub fn remove_verified_vet(env: Env, admin: Address, vet: Address) -> Result<(), BreedingError> {
+        require_admin(&env, &admin)?;
+        let vets = load_verified_vets(&env);
+        let out = vec_without(&env, &vets, &vet);
+        env.storage().persistent().set(&"verified_vets", &out);
+        Ok(())
+    }
+
+    pub fn is_verified_vet(env: Env, vet: Address) -> bool {
+        vec_contains(&load_verified_vets(&env), &vet)
+    }
+
+    /// Add `reviewer` to the eligible policy-exception-reviewer allowlist
+    /// (issue #1579). Admin-only.
+    pub fn add_policy_reviewer(
+        env: Env,
+        admin: Address,
+        reviewer: Address,
+    ) -> Result<(), BreedingError> {
+        require_admin(&env, &admin)?;
+        let mut reviewers = load_policy_reviewers(&env);
+        if !vec_contains(&reviewers, &reviewer) {
+            reviewers.push_back(reviewer);
+        }
+        env.storage().persistent().set(&"policy_reviewers", &reviewers);
+        Ok(())
+    }
+
+    /// Remove `reviewer` from the eligible policy-exception-reviewer
+    /// allowlist. Admin-only.
+    pub fn remove_policy_reviewer(
+        env: Env,
+        admin: Address,
+        reviewer: Address,
+    ) -> Result<(), BreedingError> {
+        require_admin(&env, &admin)?;
+        let reviewers = load_policy_reviewers(&env);
+        let out = vec_without(&env, &reviewers, &reviewer);
+        env.storage().persistent().set(&"policy_reviewers", &out);
+        Ok(())
+    }
+
+    pub fn is_policy_reviewer(env: Env, reviewer: Address) -> bool {
+        vec_contains(&load_policy_reviewers(&env), &reviewer)
+    }
+
     pub fn attest_health_follow_up(
         env: Env,
         vet: Address,
@@ -200,6 +327,10 @@ impl PetChainBreedingContract {
         notes_hash: Option<String>,
     ) -> Result<(), BreedingError> {
         vet.require_auth();
+
+        if !vec_contains(&load_verified_vets(&env), &vet) {
+            return Err(BreedingError::UnverifiedVet);
+        }
 
         if let Some(ref note) = notes_hash {
             if note.len() > MAX_NOTE_LEN {
@@ -406,7 +537,10 @@ impl PetChainBreedingContract {
     ) -> Result<u64, BreedingError> {
         proposer.require_auth();
 
-        if required_approvals == 0 {
+        // The proposer cannot pick a one-signer "multisig" (issue #1579):
+        // every exception needs at least MIN_POLICY_EXCEPTION_APPROVALS
+        // independent, allowlisted reviewers.
+        if required_approvals < MIN_POLICY_EXCEPTION_APPROVALS {
             return Err(BreedingError::InvalidApprovalThreshold);
         }
 
@@ -447,6 +581,10 @@ impl PetChainBreedingContract {
     ) -> Result<bool, BreedingError> {
         reviewer.require_auth();
 
+        if !vec_contains(&load_policy_reviewers(&env), &reviewer) {
+            return Err(BreedingError::NotEligibleReviewer);
+        }
+
         let mut storage = load_breeding_storage(&env);
         let idx = exception_id as u32;
         let mut exception = storage.exceptions.get(idx).ok_or(BreedingError::NotFound)?;
@@ -457,6 +595,12 @@ impl PetChainBreedingContract {
 
         if env.ledger().sequence() > exception.expiry_ledger {
             return Err(BreedingError::DeadlineExpired);
+        }
+
+        // The proposer never counts as one of their own approvals, even if
+        // they are also an allowlisted reviewer from a second address.
+        if reviewer == exception.proposed_by {
+            return Err(BreedingError::ProposerCannotApprove);
         }
 
         for i in 0..exception.approvals.len() {
@@ -605,7 +749,10 @@ mod tests {
         env.ledger().set_sequence_number(10);
 
         let (client, owner) = setup_client(&env);
+        let admin = Address::generate(&env);
         let vet = Address::generate(&env);
+        client.initialize(&admin);
+        client.add_verified_vet(&admin, &vet);
 
         let oblig_id = client.create_follow_up_obligation(&owner, &101, &202, &50);
         assert_eq!(oblig_id, 0);
@@ -631,7 +778,10 @@ mod tests {
         env.ledger().set_sequence_number(10);
 
         let (client, owner) = setup_client(&env);
+        let admin = Address::generate(&env);
         let vet = Address::generate(&env);
+        client.initialize(&admin);
+        client.add_verified_vet(&admin, &vet);
 
         let oblig_id = client.create_follow_up_obligation(&owner, &101, &202, &20);
 
@@ -711,8 +861,14 @@ mod tests {
         env.ledger().set_sequence_number(50);
 
         let (client, proposer) = setup_client(&env);
+        let admin = Address::generate(&env);
         let rev1 = Address::generate(&env);
         let rev2 = Address::generate(&env);
+        let rev3 = Address::generate(&env);
+        client.initialize(&admin);
+        client.add_policy_reviewer(&admin, &rev1);
+        client.add_policy_reviewer(&admin, &rev2);
+        client.add_policy_reviewer(&admin, &rev3);
 
         let exc_id = client.propose_policy_exception(
             &proposer,
@@ -738,11 +894,133 @@ mod tests {
         assert!(executed2);
 
         // Subsequent approval after execution fails
-        let rev3 = Address::generate(&env);
         assert_eq!(
             client.try_approve_policy_exception(&rev3, &exc_id),
             Err(Ok(BreedingError::ExceptionAlreadyExecuted))
         );
+    }
+
+    #[test]
+    fn test_policy_exception_requires_at_least_two_approvals() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(50);
+
+        let (client, proposer) = setup_client(&env);
+
+        // The proposer cannot set a one-signer threshold (issue #1579).
+        let res = client.try_propose_policy_exception(
+            &proposer,
+            &15,
+            &25,
+            &ExceptionReasonCode::GeneticDiversity,
+            &1,
+            &200,
+        );
+        assert_eq!(res, Err(Ok(BreedingError::InvalidApprovalThreshold)));
+    }
+
+    #[test]
+    fn test_policy_exception_proposer_cannot_self_approve() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(50);
+
+        let (client, proposer) = setup_client(&env);
+        let admin = Address::generate(&env);
+        let rev1 = Address::generate(&env);
+        client.initialize(&admin);
+        // The proposer is (deliberately) also allowlisted as a reviewer --
+        // it still must not be able to approve its own proposal.
+        client.add_policy_reviewer(&admin, &proposer);
+        client.add_policy_reviewer(&admin, &rev1);
+
+        let exc_id = client.propose_policy_exception(
+            &proposer,
+            &15,
+            &25,
+            &ExceptionReasonCode::GeneticDiversity,
+            &2,
+            &200,
+        );
+
+        let res = client.try_approve_policy_exception(&proposer, &exc_id);
+        assert_eq!(res, Err(Ok(BreedingError::ProposerCannotApprove)));
+
+        // A genuine third party can still approve.
+        let approved = client.approve_policy_exception(&rev1, &exc_id);
+        assert!(!approved); // only 1 of 2 required approvals so far
+    }
+
+    #[test]
+    fn test_policy_exception_rejects_non_allowlisted_reviewer() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(50);
+
+        let (client, proposer) = setup_client(&env);
+        let admin = Address::generate(&env);
+        let outsider = Address::generate(&env);
+        client.initialize(&admin);
+
+        let exc_id = client.propose_policy_exception(
+            &proposer,
+            &15,
+            &25,
+            &ExceptionReasonCode::GeneticDiversity,
+            &2,
+            &200,
+        );
+
+        let res = client.try_approve_policy_exception(&outsider, &exc_id);
+        assert_eq!(res, Err(Ok(BreedingError::NotEligibleReviewer)));
+    }
+
+    #[test]
+    fn test_attest_health_follow_up_rejects_unverified_vet() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(10);
+
+        let (client, owner) = setup_client(&env);
+        let unverified_vet = Address::generate(&env);
+
+        let oblig_id = client.create_follow_up_obligation(&owner, &101, &202, &50);
+
+        let res =
+            client.try_attest_health_follow_up(&unverified_vet, &oblig_id, &true, &4, &None);
+        assert_eq!(res, Err(Ok(BreedingError::UnverifiedVet)));
+
+        let record = client.get_follow_up_obligation(&oblig_id);
+        assert!(!record.completed);
+    }
+
+    #[test]
+    fn test_admin_initialize_is_one_time_and_gates_allowlists() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let (client, _owner) = setup_client(&env);
+        let admin = Address::generate(&env);
+        let other = Address::generate(&env);
+        let vet = Address::generate(&env);
+
+        client.initialize(&admin);
+        assert_eq!(
+            client.try_initialize(&other),
+            Err(Ok(BreedingError::AdminAlreadyInitialized))
+        );
+
+        // A non-admin cannot manage the allowlists.
+        assert_eq!(
+            client.try_add_verified_vet(&other, &vet),
+            Err(Ok(BreedingError::NotAdmin))
+        );
+
+        client.add_verified_vet(&admin, &vet);
+        assert!(client.is_verified_vet(&vet));
+        client.remove_verified_vet(&admin, &vet);
+        assert!(!client.is_verified_vet(&vet));
     }
 
     #[test]
