@@ -13,6 +13,7 @@ pub enum DataKey {
     Version,
     Passport(Address),
     FieldSettings(Address),
+    ContentVersion(Address),
     Snapshot(Address, u32),
     SnapshotCount(Address),
     SnapshotRevoked(Address, u32),
@@ -298,7 +299,12 @@ impl PassportContract {
             return Err(Error::ReceiptExpired);
         }
         let view = Self::get_passport_view(env.clone(), owner.clone())?;
-        let digest = Self::digest_view(&env, &view);
+        let content_version: u32 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContentVersion(owner.clone()))
+            .unwrap_or(0);
+        let digest = Self::digest_view(&env, &view, content_version);
         let receipt = VerificationReceipt {
             pet_id: owner.clone(),
             passport_version: settings.version,
@@ -439,6 +445,15 @@ impl PassportContract {
             .ok_or(Error::SnapshotNotFound)
     }
 
+    /// Compute the next monotonic content version for an owner's passport data.
+    fn next_content_version(env: &Env, owner: &Address) -> u32 {
+        let current: Option<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::ContentVersion(owner.clone()));
+        current.unwrap_or(0) + 1
+    }
+
     /// Compute the next monotonic version for an owner's field settings.
     fn next_version(env: &Env, owner: &Address) -> u32 {
         let current: Option<FieldSettings> = env
@@ -452,12 +467,20 @@ impl PassportContract {
     }
 
     /// Deterministic digest over the selected view fields.
-    fn digest_view(env: &Env, view: &PassportView) -> BytesN<32> {
+    ///
+    /// `content_version` is included so that two calls with the same
+    /// field-selection version but different passport content (written via
+    /// `set_passport` between the two calls) produce different digests.
+    fn digest_view(env: &Env, view: &PassportView, content_version: u32) -> BytesN<32> {
         let mut bytes: Vec<u8> = Vec::new(env);
         bytes.push_back((view.version & 0xff) as u8);
         bytes.push_back(((view.version >> 8) & 0xff) as u8);
         bytes.push_back(((view.version >> 16) & 0xff) as u8);
         bytes.push_back(((view.version >> 24) & 0xff) as u8);
+        bytes.push_back((content_version & 0xff) as u8);
+        bytes.push_back(((content_version >> 8) & 0xff) as u8);
+        bytes.push_back(((content_version >> 16) & 0xff) as u8);
+        bytes.push_back(((content_version >> 24) & 0xff) as u8);
         if let Some(name) = view.name.clone() {
             for b in name.to_bytes().iter() {
                 bytes.push_back(b);
@@ -473,9 +496,21 @@ impl PassportContract {
                 bytes.push_back(b);
             }
         }
+        if let Some(birth_date) = view.birth_date {
+            for byte in birth_date.to_le_bytes().iter() {
+                bytes.push_back(*byte);
+            }
+        }
         if let Some(microchip_id) = view.microchip_id.clone() {
             for b in microchip_id.to_bytes().iter() {
                 bytes.push_back(b);
+            }
+        }
+        if let Some(ref vaccinations) = view.vaccinations {
+            for vax in vaccinations.iter() {
+                for b in vax.to_bytes().iter() {
+                    bytes.push_back(b);
+                }
             }
         }
         env.crypto().sha256(&bytes).into()
