@@ -148,16 +148,6 @@ contract PetChainRegistry is Pausable {
     /// @param recordId ID assigned to the new record.
     /// @param vet      Address of the vet who added the record.
     event MedicalRecordAdded(uint256 indexed petId, uint256 indexed recordId, address indexed vet);
-    event MedicalRecordCorrected(
-        uint256 indexed recordId,
-        address indexed correctedBy,
-        string  oldDiagnosis,
-        string  oldTreatment,
-        string  oldNotes,
-        string  newDiagnosis,
-        string  newTreatment,
-        string  newNotes
-    );
 
     /// @notice Emitted when a medical record is corrected.
     /// @dev    The original field values are preserved in the event log for full auditability.
@@ -538,11 +528,12 @@ contract PetChainRegistry is Pausable {
         string calldata diagnosis,
         string calldata treatment,
         string calldata notes
-    ) external {
+    ) external whenNotPaused {
         uint256 petId = _recordPet[recordId];
         require(petId != 0, "PetChainRegistry: record does not exist");
         MedicalRecord storage rec = _petRecords[petId][_recordIndex[recordId]];
         require(rec.recordId == recordId, "PetChainRegistry: record not found");
+        require(pets[petId].active, "PetChainRegistry: pet inactive");
         require(
             msg.sender == rec.vet || msg.sender == admin,
             "PetChainRegistry: not authorized"

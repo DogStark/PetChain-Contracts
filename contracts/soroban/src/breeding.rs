@@ -8,6 +8,19 @@ pub const MAX_NOTE_LEN: u32 = 64;
 pub const MAX_PEDIGREE_DEPTH: u32 = 4;
 pub const BREEDING_STORAGE_VERSION: u32 = 1;
 
+#[contracttype]
+#[derive(Clone)]
+enum BreedingDataKey {
+    MigrationComplete,
+    ObligationCount,
+    Obligation(u64),
+    ReservationCount,
+    Reservation(u64),
+    ExceptionCount,
+    Exception(u64),
+    ActiveReservations(u64),
+}
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -118,6 +131,7 @@ pub struct PedigreeExport {
     pub exported_at_ledger: u32,
 }
 
+/// Legacy aggregate layout, retained for one-time migration to per-record keys.
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BreedingStorage {
@@ -127,20 +141,99 @@ pub struct BreedingStorage {
     pub exceptions: Vec<BreedingPolicyException>,
 }
 
-fn load_breeding_storage(env: &Env) -> BreedingStorage {
+fn active_reservations_for_pet(env: &Env, pet_id: u64) -> Vec<u64> {
     env.storage()
         .persistent()
-        .get(&"breeding_store")
-        .unwrap_or(BreedingStorage {
-            version: BREEDING_STORAGE_VERSION,
-            obligations: Vec::new(env),
-            reservations: Vec::new(env),
-            exceptions: Vec::new(env),
-        })
+        .get(&BreedingDataKey::ActiveReservations(pet_id))
+        .unwrap_or(Vec::new(env))
 }
 
-fn save_breeding_storage(env: &Env, storage: &BreedingStorage) {
-    env.storage().persistent().set(&"breeding_store", storage);
+fn add_active_reservation(env: &Env, pet_id: u64, reservation_id: u64) {
+    let mut ids = active_reservations_for_pet(env, pet_id);
+    ids.push_back(reservation_id);
+    env.storage()
+        .persistent()
+        .set(&BreedingDataKey::ActiveReservations(pet_id), &ids);
+}
+
+fn remove_active_reservation(env: &Env, pet_id: u64, reservation_id: u64) {
+    let ids = active_reservations_for_pet(env, pet_id);
+    let mut remaining = Vec::new(env);
+    for id in ids.iter() {
+        if id != reservation_id {
+            remaining.push_back(id);
+        }
+    }
+
+    let key = BreedingDataKey::ActiveReservations(pet_id);
+    if remaining.is_empty() {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &remaining);
+    }
+}
+
+/// Split the legacy aggregate once so routine operations never read it again.
+fn ensure_breeding_storage_migrated(env: &Env) {
+    let storage = env.storage().persistent();
+    if storage
+        .get::<_, bool>(&BreedingDataKey::MigrationComplete)
+        .unwrap_or(false)
+    {
+        return;
+    }
+
+    let legacy: Option<BreedingStorage> = storage.get(&"breeding_store");
+    if let Some(legacy) = legacy {
+        for index in 0..legacy.obligations.len() {
+            storage.set(
+                &BreedingDataKey::Obligation(index as u64),
+                &legacy.obligations.get(index).unwrap(),
+            );
+        }
+
+        for index in 0..legacy.reservations.len() {
+            let reservation = legacy.reservations.get(index).unwrap();
+            storage.set(&BreedingDataKey::Reservation(index as u64), &reservation);
+            if reservation.status == ReservationStatus::Active
+                && reservation.end_ledger > env.ledger().sequence()
+            {
+                add_active_reservation(env, reservation.dam_id, index as u64);
+                add_active_reservation(env, reservation.sire_id, index as u64);
+            }
+        }
+
+        for index in 0..legacy.exceptions.len() {
+            storage.set(
+                &BreedingDataKey::Exception(index as u64),
+                &legacy.exceptions.get(index).unwrap(),
+            );
+        }
+
+        storage.set(
+            &BreedingDataKey::ObligationCount,
+            &(legacy.obligations.len() as u64),
+        );
+        storage.set(
+            &BreedingDataKey::ReservationCount,
+            &(legacy.reservations.len() as u64),
+        );
+        storage.set(
+            &BreedingDataKey::ExceptionCount,
+            &(legacy.exceptions.len() as u64),
+        );
+        storage.remove(&"breeding_store");
+    } else {
+        storage.set(&BreedingDataKey::ObligationCount, &0u64);
+        storage.set(&BreedingDataKey::ReservationCount, &0u64);
+        storage.set(&BreedingDataKey::ExceptionCount, &0u64);
+    }
+
+    storage.set(&BreedingDataKey::MigrationComplete, &true);
+}
+
+fn next_record_count(current: u64) -> Result<u64, BreedingError> {
+    current.checked_add(1).ok_or(BreedingError::InvalidAmount)
 }
 
 #[contract]
@@ -165,8 +258,13 @@ impl PetChainBreedingContract {
             return Err(BreedingError::InvalidDeadline);
         }
 
-        let mut storage = load_breeding_storage(&env);
-        let id = storage.obligations.len() as u64;
+        ensure_breeding_storage_migrated(&env);
+        let id = env
+            .storage()
+            .persistent()
+            .get(&BreedingDataKey::ObligationCount)
+            .unwrap_or(0u64);
+        let next_count = next_record_count(id)?;
 
         let obligation = HealthFollowUpObligation {
             litter_id,
@@ -180,8 +278,12 @@ impl PetChainBreedingContract {
             notes_hash: None,
         };
 
-        storage.obligations.push_back(obligation);
-        save_breeding_storage(&env, &storage);
+        env.storage()
+            .persistent()
+            .set(&BreedingDataKey::Obligation(id), &obligation);
+        env.storage()
+            .persistent()
+            .set(&BreedingDataKey::ObligationCount, &next_count);
 
         env.events().publish(
             (symbol_short!("breed"), symbol_short!("oblig_crt")),
@@ -207,11 +309,12 @@ impl PetChainBreedingContract {
             }
         }
 
-        let mut storage = load_breeding_storage(&env);
-        let idx = obligation_id as u32;
-        let mut obligation = storage
-            .obligations
-            .get(idx)
+        ensure_breeding_storage_migrated(&env);
+        let key = BreedingDataKey::Obligation(obligation_id);
+        let mut obligation: HealthFollowUpObligation = env
+            .storage()
+            .persistent()
+            .get(&key)
             .ok_or(BreedingError::NotFound)?;
 
         if obligation.completed {
@@ -230,8 +333,7 @@ impl PetChainBreedingContract {
         obligation.surviving_offspring_count = surviving_offspring_count;
         obligation.notes_hash = notes_hash;
 
-        storage.obligations.set(idx, obligation);
-        save_breeding_storage(&env, &storage);
+        env.storage().persistent().set(&key, &obligation);
 
         env.events().publish(
             (symbol_short!("breed"), symbol_short!("oblig_att")),
@@ -245,10 +347,10 @@ impl PetChainBreedingContract {
         env: Env,
         obligation_id: u64,
     ) -> Result<HealthFollowUpObligation, BreedingError> {
-        let storage = load_breeding_storage(&env);
-        storage
-            .obligations
-            .get(obligation_id as u32)
+        ensure_breeding_storage_migrated(&env);
+        env.storage()
+            .persistent()
+            .get(&BreedingDataKey::Obligation(obligation_id))
             .ok_or(BreedingError::NotFound)
     }
 
@@ -275,26 +377,37 @@ impl PetChainBreedingContract {
             return Err(BreedingError::InvalidDeadline);
         }
 
-        let mut storage = load_breeding_storage(&env);
+        ensure_breeding_storage_migrated(&env);
+        let mut candidate_ids = active_reservations_for_pet(&env, dam_id);
+        for id in active_reservations_for_pet(&env, sire_id).iter() {
+            if !candidate_ids.contains(&id) {
+                candidate_ids.push_back(id);
+            }
+        }
 
-        for i in 0..storage.reservations.len() {
-            let existing = storage.reservations.get(i).unwrap();
+        for reservation_id in candidate_ids.iter() {
+            let existing: PairReservation = env
+                .storage()
+                .persistent()
+                .get(&BreedingDataKey::Reservation(reservation_id))
+                .ok_or(BreedingError::NotFound)?;
             if existing.status == ReservationStatus::Active {
                 if existing.end_ledger > current_ledger {
-                    let matches_dam = existing.dam_id == dam_id || existing.sire_id == dam_id;
-                    let matches_sire = existing.dam_id == sire_id || existing.sire_id == sire_id;
-                    if matches_dam || matches_sire {
-                        let overlaps = !(end_ledger <= existing.start_ledger
-                            || start_ledger >= existing.end_ledger);
-                        if overlaps {
-                            return Err(BreedingError::ReservationConflict);
-                        }
+                    let overlaps = !(end_ledger <= existing.start_ledger
+                        || start_ledger >= existing.end_ledger);
+                    if overlaps {
+                        return Err(BreedingError::ReservationConflict);
                     }
                 }
             }
         }
 
-        let reservation_id = storage.reservations.len() as u64;
+        let reservation_id = env
+            .storage()
+            .persistent()
+            .get(&BreedingDataKey::ReservationCount)
+            .unwrap_or(0u64);
+        let next_count = next_record_count(reservation_id)?;
         let reservation = PairReservation {
             reservation_id,
             breeder: breeder.clone(),
@@ -305,8 +418,14 @@ impl PetChainBreedingContract {
             status: ReservationStatus::Active,
         };
 
-        storage.reservations.push_back(reservation);
-        save_breeding_storage(&env, &storage);
+        env.storage()
+            .persistent()
+            .set(&BreedingDataKey::Reservation(reservation_id), &reservation);
+        env.storage()
+            .persistent()
+            .set(&BreedingDataKey::ReservationCount, &next_count);
+        add_active_reservation(&env, dam_id, reservation_id);
+        add_active_reservation(&env, sire_id, reservation_id);
 
         env.events().publish(
             (symbol_short!("breed"), symbol_short!("pair_res")),
@@ -323,11 +442,12 @@ impl PetChainBreedingContract {
     ) -> Result<(), BreedingError> {
         breeder.require_auth();
 
-        let mut storage = load_breeding_storage(&env);
-        let idx = reservation_id as u32;
-        let mut reservation = storage
-            .reservations
-            .get(idx)
+        ensure_breeding_storage_migrated(&env);
+        let key = BreedingDataKey::Reservation(reservation_id);
+        let mut reservation: PairReservation = env
+            .storage()
+            .persistent()
+            .get(&key)
             .ok_or(BreedingError::NotFound)?;
 
         if reservation.breeder != breeder {
@@ -339,8 +459,9 @@ impl PetChainBreedingContract {
         }
 
         reservation.status = ReservationStatus::Cancelled;
-        storage.reservations.set(idx, reservation);
-        save_breeding_storage(&env, &storage);
+        env.storage().persistent().set(&key, &reservation);
+        remove_active_reservation(&env, reservation.dam_id, reservation_id);
+        remove_active_reservation(&env, reservation.sire_id, reservation_id);
 
         env.events().publish(
             (symbol_short!("breed"), symbol_short!("res_cncl")),
@@ -354,11 +475,12 @@ impl PetChainBreedingContract {
         env: Env,
         reservation_id: u64,
     ) -> Result<bool, BreedingError> {
-        let mut storage = load_breeding_storage(&env);
-        let idx = reservation_id as u32;
-        let mut reservation = storage
-            .reservations
-            .get(idx)
+        ensure_breeding_storage_migrated(&env);
+        let key = BreedingDataKey::Reservation(reservation_id);
+        let mut reservation: PairReservation = env
+            .storage()
+            .persistent()
+            .get(&key)
             .ok_or(BreedingError::NotFound)?;
 
         if reservation.status != ReservationStatus::Active {
@@ -367,8 +489,9 @@ impl PetChainBreedingContract {
 
         if env.ledger().sequence() > reservation.end_ledger {
             reservation.status = ReservationStatus::Expired;
-            storage.reservations.set(idx, reservation);
-            save_breeding_storage(&env, &storage);
+            env.storage().persistent().set(&key, &reservation);
+            remove_active_reservation(&env, reservation.dam_id, reservation_id);
+            remove_active_reservation(&env, reservation.sire_id, reservation_id);
 
             env.events().publish(
                 (symbol_short!("breed"), symbol_short!("res_expr")),
@@ -384,10 +507,10 @@ impl PetChainBreedingContract {
         env: Env,
         reservation_id: u64,
     ) -> Result<PairReservation, BreedingError> {
-        let storage = load_breeding_storage(&env);
-        storage
-            .reservations
-            .get(reservation_id as u32)
+        ensure_breeding_storage_migrated(&env);
+        env.storage()
+            .persistent()
+            .get(&BreedingDataKey::Reservation(reservation_id))
             .ok_or(BreedingError::NotFound)
     }
 
@@ -414,8 +537,13 @@ impl PetChainBreedingContract {
             return Err(BreedingError::InvalidDeadline);
         }
 
-        let mut storage = load_breeding_storage(&env);
-        let exception_id = storage.exceptions.len() as u64;
+        ensure_breeding_storage_migrated(&env);
+        let exception_id = env
+            .storage()
+            .persistent()
+            .get(&BreedingDataKey::ExceptionCount)
+            .unwrap_or(0u64);
+        let next_count = next_record_count(exception_id)?;
 
         let exception = BreedingPolicyException {
             exception_id,
@@ -429,8 +557,12 @@ impl PetChainBreedingContract {
             expiry_ledger,
         };
 
-        storage.exceptions.push_back(exception);
-        save_breeding_storage(&env, &storage);
+        env.storage()
+            .persistent()
+            .set(&BreedingDataKey::Exception(exception_id), &exception);
+        env.storage()
+            .persistent()
+            .set(&BreedingDataKey::ExceptionCount, &next_count);
 
         env.events().publish(
             (symbol_short!("breed"), symbol_short!("exc_prop")),
@@ -447,9 +579,13 @@ impl PetChainBreedingContract {
     ) -> Result<bool, BreedingError> {
         reviewer.require_auth();
 
-        let mut storage = load_breeding_storage(&env);
-        let idx = exception_id as u32;
-        let mut exception = storage.exceptions.get(idx).ok_or(BreedingError::NotFound)?;
+        ensure_breeding_storage_migrated(&env);
+        let key = BreedingDataKey::Exception(exception_id);
+        let mut exception: BreedingPolicyException = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(BreedingError::NotFound)?;
 
         if exception.executed {
             return Err(BreedingError::ExceptionAlreadyExecuted);
@@ -473,8 +609,7 @@ impl PetChainBreedingContract {
             became_active = true;
         }
 
-        storage.exceptions.set(idx, exception);
-        save_breeding_storage(&env, &storage);
+        env.storage().persistent().set(&key, &exception);
 
         env.events().publish(
             (symbol_short!("breed"), symbol_short!("exc_appr")),
@@ -488,10 +623,10 @@ impl PetChainBreedingContract {
         env: Env,
         exception_id: u64,
     ) -> Result<BreedingPolicyException, BreedingError> {
-        let storage = load_breeding_storage(&env);
-        storage
-            .exceptions
-            .get(exception_id as u32)
+        ensure_breeding_storage_migrated(&env);
+        env.storage()
+            .persistent()
+            .get(&BreedingDataKey::Exception(exception_id))
             .ok_or(BreedingError::NotFound)
     }
 
@@ -702,6 +837,116 @@ mod tests {
 
         let reservation = client.get_reservation(&res_id);
         assert_eq!(reservation.status, ReservationStatus::Expired);
+    }
+
+    #[test]
+    fn test_legacy_breeding_storage_migrates_without_losing_records() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(10);
+
+        let mut obligations = Vec::new(&env);
+        let obligation = HealthFollowUpObligation {
+            litter_id: 1,
+            mother_id: 2,
+            deadline_ledger: 100,
+            completed: false,
+            attestation_ledger: 0,
+            attending_vet: None,
+            mother_healthy: false,
+            surviving_offspring_count: 0,
+            notes_hash: None,
+        };
+        obligations.push_back(obligation.clone());
+
+        let mut reservations = Vec::new(&env);
+        let reservation = PairReservation {
+            reservation_id: 0,
+            breeder: Address::generate(&env),
+            dam_id: 10,
+            sire_id: 20,
+            start_ledger: 50,
+            end_ledger: 100,
+            status: ReservationStatus::Active,
+        };
+        reservations.push_back(reservation.clone());
+
+        let mut exceptions = Vec::new(&env);
+        let exception = BreedingPolicyException {
+            exception_id: 0,
+            dam_id: 10,
+            sire_id: 20,
+            reason_code: ExceptionReasonCode::GeneticDiversity,
+            proposed_by: Address::generate(&env),
+            required_approvals: 2,
+            approvals: Vec::new(&env),
+            executed: false,
+            expiry_ledger: 100,
+        };
+        exceptions.push_back(exception.clone());
+
+        let (client, caller) = setup_client(&env);
+        env.as_contract(&client.address, || {
+            env.storage().persistent().set(
+                &"breeding_store",
+                &BreedingStorage {
+                    version: BREEDING_STORAGE_VERSION,
+                    obligations,
+                    reservations,
+                    exceptions,
+                },
+            );
+        });
+        assert_eq!(client.get_follow_up_obligation(&0), obligation);
+        assert_eq!(client.get_reservation(&0), reservation);
+        assert_eq!(client.get_policy_exception(&0), exception);
+        assert_eq!(client.create_follow_up_obligation(&caller, &3, &4, &200), 1);
+        assert_eq!(
+            client.try_reserve_breeding_pair(&caller, &10, &30, &60, &80),
+            Err(Ok(BreedingError::ReservationConflict))
+        );
+        assert!(env.as_contract(&client.address, || {
+            !env.storage().persistent().has(&"breeding_store")
+        }));
+    }
+
+    fn reservation_cost_with_history(history_count: u32) -> (u64, u64) {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(10);
+        let (client, breeder) = setup_client(&env);
+
+        for _ in 0..history_count {
+            let id = client.reserve_breeding_pair(&breeder, &10, &20, &50, &100);
+            client.cancel_reservation(&breeder, &id);
+        }
+
+        let cpu_before = env.budget().cpu_instruction_cost();
+        let memory_before = env.budget().memory_bytes_cost();
+        client.reserve_breeding_pair(&breeder, &10, &30, &200, &300);
+        (
+            env.budget().cpu_instruction_cost() - cpu_before,
+            env.budget().memory_bytes_cost() - memory_before,
+        )
+    }
+
+    #[test]
+    fn test_reservation_cost_stays_bounded_after_historical_growth() {
+        let (small_cpu, _) = reservation_cost_with_history(0);
+        let (large_cpu, large_memory) = reservation_cost_with_history(64);
+
+        assert!(
+            large_cpu <= small_cpu.saturating_mul(4),
+            "CPU cost grew with history: {small_cpu} -> {large_cpu}"
+        );
+        assert!(
+            large_cpu < 1_000_000,
+            "reservation CPU cost exceeds budget: {large_cpu}"
+        );
+        assert!(
+            large_memory < 1_000_000,
+            "reservation memory cost exceeds budget: {large_memory}"
+        );
     }
 
     #[test]
