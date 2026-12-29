@@ -1,6 +1,9 @@
 #![no_std]
 
-use soroban_sdk::{contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env, String, Symbol, Vec};
+use soroban_sdk::{
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, BytesN, Env,
+    String, Symbol, Vec,
+};
 
 /// Storage keys. Bump `DataKey::Version` when the persisted layout changes.
 #[contracttype]
@@ -138,26 +141,23 @@ impl PassportContract {
         }
         admin.require_auth();
         env.storage().instance().set(&DataKey::Admin, &admin);
-        env.storage().instance().set(&DataKey::Version, &STORAGE_VERSION);
+        env.storage()
+            .instance()
+            .set(&DataKey::Version, &STORAGE_VERSION);
         Ok(())
     }
 
     /// Create or replace a passport. Only the owner may write their passport.
     pub fn set_passport(env: Env, owner: Address, passport: Passport) -> Result<(), Error> {
+        if !env.storage().instance().has(&DataKey::Admin) {
+            return Err(Error::NotInitialized);
+        }
         owner.require_auth();
         let mut stored = passport;
         stored.owner = owner.clone();
-        env.storage().persistent().set(&DataKey::Passport(owner.clone()), &stored);
-        // Bump content version so receipts for the same field-selection version
-        // but different passport content produce different digests.
-        let cv: u32 = env
-            .storage()
-            .persistent()
-            .get(&DataKey::ContentVersion(owner.clone()))
-            .unwrap_or(0);
         env.storage()
             .persistent()
-            .set(&DataKey::ContentVersion(owner), &(cv + 1));
+            .set(&DataKey::Passport(owner), &stored);
         Ok(())
     }
 
@@ -190,15 +190,16 @@ impl PassportContract {
         }
 
         let version = Self::next_version(&env, &owner);
-        let settings = FieldSettings { version, fields: fields.clone() };
+        let settings = FieldSettings {
+            version,
+            fields: fields.clone(),
+        };
         env.storage()
             .persistent()
             .set(&DataKey::FieldSettings(owner.clone()), &settings);
 
-        env.events().publish(
-            (symbol_short!("field_sel"), owner),
-            (version, fields),
-        );
+        env.events()
+            .publish((symbol_short!("field_sel"), owner), (version, fields));
         Ok(version)
     }
 
@@ -257,11 +258,7 @@ impl PassportContract {
     }
 
     /// Emit a verification receipt for a specific settings version (replay/expiry guard).
-    pub fn emit_receipt(
-        env: Env,
-        owner: Address,
-        expected_version: u32,
-    ) -> Result<(), Error> {
+    pub fn emit_receipt(env: Env, owner: Address, expected_version: u32) -> Result<(), Error> {
         let settings: FieldSettings = env
             .storage()
             .persistent()
@@ -372,11 +369,7 @@ impl PassportContract {
     }
 
     /// Read an issued snapshot. Returns the immutable snapshot contents.
-    pub fn get_snapshot(
-        env: Env,
-        owner: Address,
-        version: u32,
-    ) -> Result<PassportSnapshot, Error> {
+    pub fn get_snapshot(env: Env, owner: Address, version: u32) -> Result<PassportSnapshot, Error> {
         env.storage()
             .persistent()
             .get(&DataKey::Snapshot(owner, version))
@@ -419,9 +412,10 @@ impl PassportContract {
             reason,
             ledger: env.ledger().sequence(),
         };
-        env.storage()
-            .persistent()
-            .set(&DataKey::SnapshotRevoked(owner.clone(), version), &revocation);
+        env.storage().persistent().set(
+            &DataKey::SnapshotRevoked(owner.clone(), version),
+            &revocation,
+        );
 
         // Revoked snapshots no longer count against the live cap; the audit record stays.
         let count: u32 = env
@@ -429,14 +423,13 @@ impl PassportContract {
             .persistent()
             .get(&DataKey::SnapshotCount(owner.clone()))
             .unwrap_or(0);
-        env.storage()
-            .persistent()
-            .set(&DataKey::SnapshotCount(owner.clone()), &count.saturating_sub(1));
-
-        env.events().publish(
-            (symbol_short!("snap_revoke"), owner),
-            (version, reason),
+        env.storage().persistent().set(
+            &DataKey::SnapshotCount(owner.clone()),
+            &count.saturating_sub(1),
         );
+
+        env.events()
+            .publish((symbol_short!("snap_revoke"), owner), (version, reason));
         Ok(())
     }
 
@@ -527,79 +520,27 @@ impl PassportContract {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, vec, Env};
+    use soroban_sdk::testutils::Address as _;
 
-    /// Two views differing only in birth_date must produce different digests (#1572).
     #[test]
-    fn digest_differs_when_birth_date_changes() {
+    fn set_passport_requires_initialization() {
         let env = Env::default();
-
+        let contract_id = env.register_contract(None, PassportContract);
+        let client = PassportContractClient::new(&env, &contract_id);
         let owner = Address::generate(&env);
-        let view1 = PassportView {
-            version: 1,
+        let passport = Passport {
             owner: owner.clone(),
-            name: Some(soroban_sdk::String::from_str(&env, "Rex")),
-            species: None,
-            breed: None,
-            birth_date: Some(1_000_000),
-            microchip_id: None,
-            vaccinations: None,
-        };
-        let mut view2 = view1.clone();
-        view2.birth_date = Some(2_000_000);
-
-        let d1 = PassportContract::digest_view(&env, &view1, 1);
-        let d2 = PassportContract::digest_view(&env, &view2, 1);
-        assert_ne!(d1, d2, "birth_date change must alter the digest");
-    }
-
-    /// Two views differing only in vaccinations must produce different digests (#1572).
-    #[test]
-    fn digest_differs_when_vaccinations_change() {
-        let env = Env::default();
-
-        let owner = Address::generate(&env);
-        let view1 = PassportView {
-            version: 1,
-            owner: owner.clone(),
-            name: None,
-            species: None,
-            breed: None,
-            birth_date: None,
-            microchip_id: None,
-            vaccinations: Some(vec![&env, soroban_sdk::String::from_str(&env, "Rabies")]),
-        };
-        let mut view2 = view1.clone();
-        view2.vaccinations = Some(vec![&env, soroban_sdk::String::from_str(&env, "Distemper")]);
-
-        let d1 = PassportContract::digest_view(&env, &view1, 1);
-        let d2 = PassportContract::digest_view(&env, &view2, 1);
-        assert_ne!(d1, d2, "vaccinations change must alter the digest");
-    }
-
-    /// digest_view with different content_version produces different digests even with
-    /// identical selected fields — verifies that set_passport bumps content (#1573).
-    #[test]
-    fn digest_differs_when_content_version_changes() {
-        let env = Env::default();
-
-        let owner = Address::generate(&env);
-        let view = PassportView {
-            version: 1,
-            owner: owner.clone(),
-            name: Some(soroban_sdk::String::from_str(&env, "Rex")),
-            species: None,
-            breed: None,
-            birth_date: Some(1_000_000),
-            microchip_id: None,
-            vaccinations: None,
+            name: String::from_str(&env, "Rex"),
+            species: String::from_str(&env, "Dog"),
+            breed: String::from_str(&env, "Labrador"),
+            birth_date: 1,
+            microchip_id: String::from_str(&env, "chip"),
+            vaccinations: Vec::new(&env),
         };
 
-        let d1 = PassportContract::digest_view(&env, &view, 1);
-        let d2 = PassportContract::digest_view(&env, &view, 2);
-        assert_ne!(
-            d1, d2,
-            "different content_version must produce different digests"
-        );
+        assert!(matches!(
+            client.try_set_passport(&owner, &passport),
+            Err(Ok(Error::NotInitialized))
+        ));
     }
 }

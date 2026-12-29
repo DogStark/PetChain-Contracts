@@ -585,6 +585,31 @@ describe("PetChainRegistry", function () {
       expect(records[0].diagnosis).to.equal("Admin corrected diag");
     });
 
+    it("cannot correct records while paused, but can after unpausing", async function () {
+      await registry.connect(admin).pause();
+      await expect(
+        registry.connect(vet).correctMedicalRecord(
+          recordId, "Paused diagnosis", "Paused treatment", ""
+        )
+      ).to.be.revertedWithCustomError(registry, "EnforcedPause");
+
+      await registry.connect(admin).unpause();
+      await expect(
+        registry.connect(vet).correctMedicalRecord(
+          recordId, "Resumed diagnosis", "Resumed treatment", ""
+        )
+      ).to.not.be.reverted;
+    });
+
+    it("cannot correct records for an inactive pet", async function () {
+      await registry.connect(owner).deactivatePet(petId);
+      await expect(
+        registry.connect(vet).correctMedicalRecord(
+          recordId, "Inactive diagnosis", "Inactive treatment", ""
+        )
+      ).to.be.revertedWith("PetChainRegistry: pet inactive");
+    });
+
     it("emits MedicalRecordCorrected preserving original values", async function () {
       await expect(
         registry.connect(vet).correctMedicalRecord(
@@ -883,7 +908,7 @@ describe("PetChainRegistry", function () {
       )
         .to.emit(registry, "MedicalRecordCorrected")
         .withArgs(
-          recordId, vet.address,
+        recordId, petId, vet.address,
           "wrong diagnosis", "wrong treatment", "wrong notes",
           "correct diagnosis", "correct treatment", "correct notes"
         );
